@@ -297,3 +297,46 @@ main { padding: 12px 16px 0; }
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+/* 导入录音 */
+.import .hint { margin: 0 0 10px; }
+.import .hint.small { font-size: 12px; opacity: .75; margin-top: 14px; }
+.import input[type="file"] {
+  display: block; width: 100%; margin: 0 0 10px;
+  font-size: 14px; color: inherit;
+}
+.import button#uploadBtn {
+  width: 100%; padding: 12px; border: 0; border-radius: 10px;
+  background: #0a6c5b; color: #fff; font-size: 15px; font-weight: 600;
+}
+.import button#uploadBtn:disabled { opacity: .5; }
+.import .status { margin: 10px 0 0; font-size: 13px; min-height: 1em; }
+.import .status.ok { color: #0a6c5b; }
+.import .status.error { color: #c0392b; }
+
+/* 已导入的录音 */
+.rec-list { list-style: none; margin: 0; padding: 0; }
+.rec {
+  padding: 10px 12px; margin: 0 0 8px; border-radius: 10px;
+  background: rgba(127,127,127,.08); cursor: pointer;
+}
+.rec:active { background: rgba(127,127,127,.18); }
+.rec-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.rec-name { font-size: 15px; font-weight: 600; }
+.rec-status { font-size: 12px; opacity: .7; white-space: nowrap; }
+.rec-status.ok { color: #0a6c5b; opacity: 1; }
+.rec-status.error { color: #c0392b; opacity: 1; }
+.rec-meta { font-size: 12px; opacity: .65; margin-top: 2px; }
+.rec-detail {
+  margin: 12px 0 0; padding: 12px; border-radius: 10px;
+  border: 1px solid rgba(127,127,127,.25);
+}
+.rec-detail-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.rec-detail-head button {
+  border: 0; background: transparent; color: inherit; opacity: .7;
+  font-size: 13px; cursor: pointer;
+}
+.rec-detail .row { margin: 0 0 10px; }
+.rec-detail .row .meta { font-size: 12px; opacity: .6; margin-bottom: 2px; }
+.rec-actions { display: flex; gap: 10px; align-items: center; }
+.rec-actions #recCopy { color: #0a6c5b; opacity: 1; font-weight: 600; }

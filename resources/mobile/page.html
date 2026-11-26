@@ -15,12 +15,16 @@
   <h1>{{TITLE}}</h1>
   <p class="hint">{{HINT}}</p>
   <nav class="tabs" role="tablist">
-    <button type="button" role="tab" data-tab="today" aria-selected="true" class="on">今日</button>
+    <button type="button" role="tab" data-tab="import" aria-selected="true" class="on">导入</button>
+    <button type="button" role="tab" data-tab="today" aria-selected="false">今日</button>
     <button type="button" role="tab" data-tab="minutes" aria-selected="false">纪要</button>
   </nav>
 </header>
 <main>
-  <section class="panel on" data-panel="today">
+  <section class="panel on" data-panel="import">
+{{IMPORT}}
+  </section>
+  <section class="panel" data-panel="today">
 {{TODAY}}
   </section>
   <section class="panel" data-panel="minutes">

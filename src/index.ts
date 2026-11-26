@@ -143,7 +143,7 @@ export function apply(ctx: Context, rawConfig?: unknown): void {
     () => asr.status().language ?? 'zhen',
   )
   scope.effect(() => registerMeetingRoutes(scope, service, jobs, { models: asrModels, runtime: asr, downloads, imports: importService }), 'meeting-minutes: panel rpc')
-    scope.effect(() => registerMobile(scope, service), 'meeting-minutes: mobile page')
+    scope.effect(() => registerMobile(scope, service, importService), 'meeting-minutes: mobile page')
   })
 
   ctx.inject(['tools'], (scope: Context) => {
