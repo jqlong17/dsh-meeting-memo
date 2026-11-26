@@ -47,7 +47,7 @@
     "check:client": "node --experimental-strip-types scripts/check-client.mjs",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "prepare": "npm run build",
-    "check:mobile": "node selftest-mobile.mjs",
+    "check:mobile": "node scripts/check-mobile.mjs",
     "build:native": "./scripts/build-native.sh",
     "prepublishOnly": "node scripts/prepublish-check.mjs"
   },

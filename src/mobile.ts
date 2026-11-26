@@ -260,7 +260,7 @@ function renderImportPanel(token: string, importListHtml = ''): string {
         }
         currentText = rows.map(function (row) {
           return '[' + clock(row.startSec) + '] ' + row.text;
-        }).join('\n');
+        }).join('\\n');
         detailBody.innerHTML = rows.map(function (row) {
           return '<article class="row"><div class="meta"><span class="time">'
             + esc(clock(row.startSec)) + '</span></div><p>' + esc(row.text) + '</p></article>';
