@@ -55,10 +55,6 @@ function escapeHtml(value: unknown): string {
     .replaceAll("'", '&#39;')
 }
 
-function mintToken(): string {
-  // 只要 32 位 base64url，App 不校验来源。
-  return randomBytes(24).toString('base64url').slice(0, 32)
-}
 
 /** 纪要正文是 Markdown，手机上只取开头几行做摘要。 */
 function summarize(markdown: string, max = 120): string {
@@ -501,6 +497,7 @@ export function registerMobile(
 ): () => void {
   const webServer = (ctx as unknown as { webServer?: { register?: (spec: unknown) => () => void } }).webServer
   if (!webServer || typeof webServer.register !== 'function') return () => {}
+  const home = service.config.home
 
   return webServer.register({
     kind: 'prefix',
@@ -523,12 +520,18 @@ export function registerMobile(
         if (req.method !== 'POST') return send(405, 'method not allowed')
         const rejection = connection?.requestRejection?.(req)
         if (rejection !== undefined) return send(rejection, 'unauthorized')
-        return send(200, JSON.stringify({ token: mintToken(), expiresIn: 300 }), 'application/json; charset=utf-8')
+        const minted = mintToken(home)
+        return send(
+          200,
+          JSON.stringify({ token: minted.token, issuedAt: minted.issuedAt, expiresAt: minted.expiresAt, expiresIn: Math.floor(TOKEN_TTL_MS / 1000) }),
+          'application/json; charset=utf-8',
+        )
       }
 
-      // ② 下面全部只验 token 格式
+      // ② 以下所有读取/上传都必须带上**由本服务签发且未过期**的令牌。
+      //    只验格式曾经是个真问题：格式对的任意串都能读到转写和纪要。
       const token = url.searchParams.get('mt') ?? ''
-      if (!TOKEN_RE.test(token)) return send(401, '请从 DSH Pocket App 内打开')
+      if (!verifyToken(home, token)) return send(401, '链接已失效，请从 DSH Pocket App 重新打开')
 
       // ③ 上传：手机录音 -> ImportService.start
       if (url.pathname === `${MOBILE_CHANNEL}/upload`) {
