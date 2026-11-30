@@ -30,6 +30,18 @@ test('digital silence is told apart from a dead input tap', () => {
   assert.equal(dead.mic, 'dead')
   assert.equal(audioNeedsRestart(dead), true)
 
+  // Mic fine, system tap dead (sleep / lock screen): that is a broken stream, not
+  // a quiet room, so it must rebuild too.
+  const systemDead = audioHealthOf([{ micBuffers: 600, systemBuffers: 0, micPeak: 0.33, systemPeak: 0 }], true)
+  assert.equal(systemDead.mic, 'ok')
+  assert.equal(systemDead.system, 'dead')
+  assert.equal(audioNeedsRestart(systemDead), true)
+
+  // Buffers arriving with a silent signal is just nobody playing audio.
+  const systemQuiet = audioHealthOf([{ micBuffers: 600, systemBuffers: 600, micPeak: 0.33, systemPeak: 0 }], true)
+  assert.equal(systemQuiet.system, 'silent')
+  assert.equal(audioNeedsRestart(systemQuiet), false)
+
   // Rows written before this field existed must not look dead.
   assert.equal(audioHealthOf([{ micSpeechSeconds: 0 }], true).mic, 'off')
 })
@@ -133,6 +145,43 @@ test('adding a model selects it, and the ASR log is readable by the today view',
 
     writeSelectedRoot(home, root)
     assert.equal(readSelectedRoot(home), root)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+    rmSync(model, { recursive: true, force: true })
+  }
+})
+
+test('a registered model is re-checked on read, so a moved folder is not offered for recording', () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'mm-stale-'))
+  const model = mkdtempSync(path.join(os.tmpdir(), 'mm-stale-model-'))
+  try {
+    mkdirSync(path.join(model, 'SenseVoiceSmall_int8.mlmodelc'))
+    mkdirSync(path.join(model, 'SenseVoicePreprocessor.mlmodelc'))
+    writeFileSync(path.join(model, 'vocab.json'), JSON.stringify(['a']))
+    const registry = new AsrModelRegistry(home)
+    const added = registry.add(model, 'SenseVoice')
+    assert.equal(registry.selected()?.usable, true)
+
+    // The folder goes away (moved, unmounted, deleted) but the store still says usable.
+    rmSync(model, { recursive: true, force: true })
+    const stale = registry.selected()
+    assert.equal(stale?.id, added.id)
+    assert.equal(stale?.usable, false)
+    assert.match(stale?.note ?? '', /不存在/)
+
+    // A folder that exists but lost its weights must not pass either.
+    const broken = mkdtempSync(path.join(os.tmpdir(), 'mm-broken-'))
+    mkdirSync(path.join(broken, 'SenseVoiceSmall_int8.mlmodelc'))
+    mkdirSync(path.join(broken, 'SenseVoicePreprocessor.mlmodelc'))
+    writeFileSync(path.join(broken, 'vocab.json'), JSON.stringify(['a']))
+    const partial = registry.add(broken)
+    assert.equal(registry.selected()?.usable, true)
+    rmSync(path.join(broken, 'SenseVoicePreprocessor.mlmodelc'), { recursive: true, force: true })
+    rmSync(path.join(broken, 'vocab.json'), { force: true })
+    assert.equal(registry.selected()?.id, partial.id)
+    assert.equal(registry.selected()?.usable, false)
+    assert.match(registry.selected()?.note ?? '', /重新下载/)
+    rmSync(broken, { recursive: true, force: true })
   } finally {
     rmSync(home, { recursive: true, force: true })
     rmSync(model, { recursive: true, force: true })

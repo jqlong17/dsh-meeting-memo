@@ -61,7 +61,14 @@ export function audioHealthOf(samples: Record<string, unknown>[], systemOn: bool
   return { mic, system, silentMinutes }
 }
 
-/** A run of digital silence means the tap died even though the process is alive. */
+/**
+ * A run of digital silence means the tap died even though the process is alive.
+ * The system tap dies the same way — and with zero buffers it is not "the room is
+ * quiet", it is a stream that never came back (sleep, lock screen, revoked grant).
+ * `silent` on the system track is normal: buffers keep arriving while nothing plays.
+ */
 export function audioNeedsRestart(health: AudioHealth, minutes = 3): boolean {
-  return health.mic === 'dead' || health.mic === 'silent' && health.silentMinutes >= minutes
+  if (health.mic === 'dead') return true
+  if (health.system === 'dead') return true
+  return health.mic === 'silent' && health.silentMinutes >= minutes
 }

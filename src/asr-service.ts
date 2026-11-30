@@ -2,7 +2,7 @@
  * Supervises the Swift capture helper. The panel only flips enabled/mode;
  * closing the sidebar does not stop recording.
  */
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -16,6 +16,28 @@ import { setAssignment } from './speaker-assignments.ts'
 import { buildCentroids, decodeEmbedding, matchSpeaker, type CentroidSet } from './speaker-live.ts'
 import { readLabels } from './speaker-labels.ts'
 import { sherpaCommand, sherpaReady, transcribeWav } from './sherpa.ts'
+
+/**
+ * 采集助手的 stderr 里带着绝对路径和英文底层错误，直接顶到面板上会吓到用户。
+ * 这里折叠本机路径，并把几类常见故障换成一句人话；兜底才展示原文。
+ */
+export function friendlyError(text: string): string {
+  const raw = String(text || '').trim()
+  if (!raw) return '转写服务出错了，点「重启采集」试一次。'
+  const home = process.env.HOME
+  let out = home && home.length > 1 ? raw.split(home).join('~') : raw
+  out = out.replace(/file:\/\//g, '')
+  if (/model is not found|mlmodelc|model\.onnx|vocab\.json/i.test(out)) {
+    return '模型文件找不到或已损坏，去「模型」里重新下载一份。'
+  }
+  if (/TCC|not authorized|Operation not permitted|permission/i.test(out)) {
+    return '系统权限被拒绝，去上面的「权限」里重新授权。'
+  }
+  if (/AudioDevice|device unavailable|HAL|!obj/i.test(out)) {
+    return '音频设备不可用，换一个麦克风或重新插拔耳机试试。'
+  }
+  return out.length > 200 ? `${out.slice(0, 200)}…` : out
+}
 
 export interface AsrStatus {
   enabled: boolean
@@ -269,6 +291,8 @@ export class AsrRuntime {
   private inputs: Array<{ uid: string; name: string; default?: boolean }> = []
   private audioRestarts = 0
   private lastReconnectAt = 0
+  /** 系统声音连续重连次数：超过上限就停下来，别把麦克风也一起拖进重启循环。 */
+  private systemDeadAttempts = 0
   private watchdog: ReturnType<typeof setInterval> | null = null
   private restarts = 0
   private disposed = false
@@ -423,7 +447,7 @@ export class AsrRuntime {
     }
     if (!model.usable) {
       this.phase = 'failed'
-      this.message = '这个模型还不能用来录音。可选 Core ML，或 sherpa-onnx 的 SenseVoice / Zipformer / Moonshine。'
+      this.message = model.note || '这个模型还不能用来录音。可选 Core ML，或 sherpa-onnx 的 SenseVoice / Zipformer / Moonshine。'
       return
     }
     if (model.kind !== 'coreml-sensevoice' && !sherpaReady(this.home)) {
@@ -442,7 +466,7 @@ export class AsrRuntime {
     } catch (error) {
       this.phase = 'failed'
       this.lastError = error instanceof Error ? error.message : String(error)
-      this.message = this.lastError
+      this.message = friendlyError(this.lastError)
     }
   }
 
@@ -549,7 +573,7 @@ export class AsrRuntime {
       this.restarts += 1
       if (this.restarts > 5) {
         this.phase = 'failed'
-        this.message = this.lastError || '采集进程反复退出，已停止自动重启。'
+        this.message = this.lastError ? friendlyError(this.lastError) : '采集进程反复退出，已停止自动重启。'
         return
       }
       this.phase = 'starting'
@@ -691,9 +715,9 @@ export class AsrRuntime {
       if (event.track === 'system') this.system = false
       if (event.track === 'mic') {
         this.phase = 'failed'
-        this.message = this.lastError
+        this.message = friendlyError(this.lastError)
       } else if (this.phase !== 'failed') {
-        this.message = this.lastError
+        this.message = friendlyError(this.lastError)
       }
       return
     }
@@ -771,8 +795,13 @@ export class AsrRuntime {
       if (Number.isFinite(Number(event.micBuffers))) {
         this.audioTicks = [...this.audioTicks, event].slice(-8)
         const health = audioHealthOf(this.audioTicks, this.system !== false)
-        if (audioNeedsRestart(health) && Date.now() - this.lastReconnectAt > 120_000) {
-          this.reconnectForAudio()
+        // 系统声音恢复后重新计数，避免以前失败过就一直不再自愈
+        if (health.system !== 'dead') this.systemDeadAttempts = 0
+        const systemDeadTooLong = health.system === 'dead' && this.systemDeadAttempts >= 5
+        if (systemDeadTooLong) {
+          this.message = '系统声音一直收不到，已停止自动重连。确认「屏幕录制」已授权后点「重启采集」。'
+        } else if (audioNeedsRestart(health) && Date.now() - this.lastReconnectAt > 120_000) {
+          this.reconnectForAudio(health.system === 'dead' ? 'system' : 'mic')
         } else if (health.mic === 'ok' && this.phase === 'running' && !this.lastError?.startsWith('麦克风收不到')) {
           this.message = '正在录音并转写。'
         }
@@ -784,13 +813,14 @@ export class AsrRuntime {
    * A muted or detached input keeps the process alive and keeps writing
    * heartbeats, so the stall watchdog never fires. Rebuild the audio engine.
    */
-  private reconnectForAudio(): void {
+  private reconnectForAudio(reason: 'mic' | 'system' = 'mic'): void {
     this.lastReconnectAt = Date.now()
     this.audioRestarts += 1
+    if (reason === 'system') this.systemDeadAttempts += 1
     this.audioTicks = []
     this.restarts = 0
-    this.message = '麦克风没有收到声音，正在重连…'
-    this.lastError = '麦克风没有收到声音，已自动重连。'
+    this.message = reason === 'system' ? '系统声音没有收到，正在重连…' : '麦克风没有收到声音，正在重连…'
+    this.lastError = reason === 'system' ? '系统声音没有收到，已自动重连。' : '麦克风没有收到声音，已自动重连。'
     const model = this.models.selected()
     this.stopChild()
     if (!model) return
@@ -960,9 +990,10 @@ export class AsrRuntime {
    * 查询（可选请求）麦克风与屏幕录制权限。
    * 屏幕录制的授权绑定在二进制签名上，所以面板要能随时看到当前真实状态。
    */
-  async permissions(request = false): Promise<{ mic: 'authorized' | 'denied' | 'restricted' | 'notDetermined' | 'unknown'; screen: boolean; supported: boolean }> {
-    const helper = this.helperPath ?? path.join(this.home, 'bin', 'asr-helper')
-    if (!existsSync(helper)) return { mic: 'unknown', screen: false, supported: false }
+  async permissions(request = false): Promise<{ mic: 'authorized' | 'denied' | 'restricted' | 'notDetermined' | 'unknown'; screen: boolean; supported: boolean; helperPath: string; hostApp: string }> {
+    const helper = this.helperFile()
+    const hostApp = this.hostAppPath()
+    if (!existsSync(helper)) return { mic: 'unknown', screen: false, supported: false, helperPath: helper, hostApp }
     return new Promise((resolve) => {
       const child = spawn(helper, ['permissions', ...(request ? ['--request'] : [])], { stdio: ['ignore', 'pipe', 'pipe'] })
       let out = ''
@@ -976,16 +1007,95 @@ export class AsrRuntime {
           const parsed = JSON.parse(line) as { mic?: string; screen?: boolean }
           const mic = parsed.mic === 'authorized' || parsed.mic === 'denied' || parsed.mic === 'restricted' || parsed.mic === 'notDetermined'
             ? parsed.mic : 'unknown'
-          resolve({ mic, screen: Boolean(parsed.screen), supported: true })
+          resolve({ mic, screen: Boolean(parsed.screen), supported: true, helperPath: helper, hostApp })
         } catch {
-          resolve({ mic: 'unknown', screen: false, supported: false })
+          resolve({ mic: 'unknown', screen: false, supported: false, helperPath: helper, hostApp })
         }
       })
       child.on('error', () => {
         clearTimeout(timer)
-        resolve({ mic: 'unknown', screen: false, supported: false })
+        resolve({ mic: 'unknown', screen: false, supported: false, helperPath: helper, hostApp })
       })
     })
+  }
+
+  /**
+   * 屏幕录制没法在进程里"请求"出来：tccd 对这条链路一律
+   * "does not allow prompting; returning denied"（CGRequestScreenCaptureAccess 和
+   * ScreenCaptureKit 都一样），必须用户去系统设置手动加。这里直接把面板打开。
+   */
+  openPermissionSettings(): { opened: boolean; helperPath: string; hostApp: string } {
+    const helperPath = this.helperFile()
+    const hostApp = this.hostAppPath()
+    if (process.platform !== 'darwin') return { opened: false, helperPath, hostApp }
+    execFile('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'], () => {
+      // 打不开也不报错：面板上还给了路径，用户可以自己找
+    })
+    return { opened: true, helperPath, hostApp }
+  }
+
+  helperFile(): string {
+    return this.helperPath ?? path.join(this.home, 'bin', 'asr-helper')
+  }
+
+  /**
+   * replayd（系统的屏幕捕获服务）会卡在「能启动、送不出帧」的状态，睡眠唤醒后常见：
+   * 日志里是 SCRemoteQueue_EnqueueSampleBuffer: Cannot Enqueue on an invalid remoteQueue。
+   * 重启它就能恢复，但会中断别的 app 正在进行的屏幕共享，所以只在用户点按钮时执行。
+   */
+  async repairSystemAudio(): Promise<{ ok: boolean; message: string }> {
+    if (process.platform !== 'darwin') return { ok: false, message: '只有 macOS 需要这一步。' }
+    await new Promise<void>((resolve) => {
+      execFile('killall', ['replayd'], () => resolve())
+    })
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    this.lastReconnectAt = 0
+    this.systemDeadAttempts = 0
+    this.audioRestarts = 0
+    this.audioTicks = []
+    const model = this.models.selected()
+    this.stopChild()
+    if (model && this.persisted.enabled) {
+      setTimeout(() => {
+        if (this.disposed || !this.persisted.enabled) return
+        void this.start()
+      }, 800).unref?.()
+    }
+    return { ok: true, message: '系统捕获服务已重启，正在重新开始采集。' }
+  }
+
+  /**
+   * 让宿主自己去触发屏幕录制授权。
+   * 插件拉起的子进程弹不出框（tccd 一律 "does not allow prompting"），
+   * 但 DSH 自己是正常的 app 进程，它的 desktopCapturer 能弹出系统对话框，
+   * 授权也记在 com.deepseek.dsh 名下，子进程跟着继承。
+   */
+  async requestScreenFromHost(): Promise<{ ok: boolean; granted: boolean; error?: string }> {
+    try {
+      const electron = await import('electron') as unknown as {
+        desktopCapturer?: { getSources: (options: unknown) => Promise<unknown> }
+        default?: { desktopCapturer?: { getSources: (options: unknown) => Promise<unknown> } }
+      }
+      const capturer = electron.desktopCapturer ?? electron.default?.desktopCapturer
+      if (!capturer?.getSources) {
+        return { ok: false, granted: false, error: '宿主里没有 desktopCapturer' }
+      }
+      await capturer.getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } })
+      const after = await this.permissions(false)
+      return { ok: true, granted: after.screen }
+    } catch (error) {
+      return { ok: false, granted: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  /**
+   * 采集进程是 DSH 的子进程，tccd 把「负责进程」记成宿主 app（com.deepseek.dsh），
+   * 屏幕录制的判定用宿主 app 的身份。所以用户要授权的是 DSH 本身，不是 helper。
+   * 这里从可执行文件路径反推 .app 包。
+   */
+  hostAppPath(): string {
+    const match = process.execPath.match(/^(.*?\.app)\/Contents\/MacOS\//)
+    return match ? match[1] : ''
   }
 
   private watchMemory(): void {

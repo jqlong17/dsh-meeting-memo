@@ -377,8 +377,27 @@ export class AsrModelRegistry {
 
   private catalog(store: { library: string | null; models: AsrModel[] }): AsrModel[] {
     const library = store.library ? scanLibrary(store.library) : []
-    const manual = store.models.filter((model) => !library.some((item) => item.path === model.path))
+    const manual = store.models
+      .filter((model) => !library.some((item) => item.path === model.path))
+      .map((model) => this.revalidate(model))
     return [...library, ...manual]
+  }
+
+  /**
+   * 手动登记的模型只在写入时判断过一次可用性。目录被移动、删除或下载中断后，
+   * store 里仍写着 usable: true，选中它就直接把采集进程喂给内核，报一个
+   * "the model is not found at URL" 的底层错误。这里按当前磁盘状态重新判一遍。
+   */
+  private revalidate(model: AsrModel): AsrModel {
+    if (!existsSync(model.path)) {
+      return { ...model, usable: false, note: '模型目录已不存在（被移动或删除），重新选择一份' }
+    }
+    if (!model.usable) return model
+    const classified = classifyModel(model.path)
+    if (!classified || !classified.usable) {
+      return { ...model, usable: false, note: '模型目录不完整，缺少权重或词表文件，重新下载一份' }
+    }
+    return model
   }
 
   private write(store: { selectedId: string | null; library: string | null; models: AsrModel[] }): void {

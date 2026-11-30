@@ -1,6 +1,6 @@
 {
   "name": "dsh-meeting-memo",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "description": "Meeting minutes in the right sidebar: local capture, transcription, and structured minutes.",
   "type": "module",
   "main": "./lib/index.js",
@@ -58,7 +58,9 @@
     "scripts",
     "cordis.patch.yml",
     "locale",
-    "docs",
+    "docs/assets",
+    "docs/DETAIL.md",
+    "docs/DETAIL.zh.md",
     "icon.svg",
     "README.md",
     "LICENSE"

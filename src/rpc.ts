@@ -543,9 +543,15 @@ async function dispatch(
     }
     case 'asr.permissions': {
       const runtime = requireAsr(asr).runtime
-      // 传 request=true 会弹系统授权框（屏幕录制）
+      // request=true 只在特定情况下能弹框；屏幕录制基本弹不出来，要看 helperPath 手动加
       return runtime.permissions(payload.request === true)
     }
+    case 'asr.openPermissionSettings':
+      return requireAsr(asr).runtime.openPermissionSettings()
+    case 'asr.requestScreenFromHost':
+      return requireAsr(asr).runtime.requestScreenFromHost()
+    case 'asr.repairSystemAudio':
+      return requireAsr(asr).runtime.repairSystemAudio()
     case 'asr.status':
       return requireAsr(asr).runtime.status()
     case 'asr.set': {

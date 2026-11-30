@@ -1399,12 +1399,24 @@ export function Panel(props: PanelProps) {
     void loadAsr()
   }
 
-  // 下载完成后，如果下的是 SenseVoice int8，就顺手切过去。
+  // 下载完成后自动切到刚下好的那份：Mac 上新手点的就是 Core ML，下完不切过去
+  // 会一直停在「就绪但没选中」，录音服务起不来。已经有一份能用的选择时不抢。
   useEffect(() => {
-    const job = (models?.downloads ?? []).find((item) => item.id === 'sensevoice-small')
-    if (!job || job.status !== 'done') return
-    const target = (models?.models ?? []).find((item) => /sensevoice/i.test(item.name) && item.kind !== 'coreml-sensevoice')
-    if (target && target.id !== models?.selectedId && target.usable) void selectModel(target.id)
+    const jobs = models?.downloads ?? []
+    const done = jobs.filter((job) => job.status === 'done')
+    if (!done.length) return
+    const current = (models?.models ?? []).find((item) => item.id === models?.selectedId) ?? null
+    if (current?.usable) return
+    const lastSegment = (value: string): string => value.replace(/\/+$/, '').split('/').pop() ?? ''
+    for (const job of done) {
+      const offer = (models?.offers ?? []).find((item) => item.id === job.id)
+      if (!offer) continue
+      const target = (models?.models ?? []).find((item) => item.usable && lastSegment(item.path) === offer.folder)
+      if (target && target.id !== models?.selectedId) {
+        void selectModel(target.id)
+        return
+      }
+    }
   }, [models, selectModel])
 
   const downloadModel = async (id: string) => {
@@ -1437,21 +1449,101 @@ export function Panel(props: PanelProps) {
     setAsr(result.value)
   }
 
-  const [perms, setPerms] = useState<{ mic: string; screen: boolean; supported: boolean } | null>(null)
+  const [perms, setPerms] = useState<{ mic: string; screen: boolean; supported: boolean; helperPath?: string; hostApp?: string } | null>(null)
+  // Host 还没带上 helperPath 时，从模型目录反推同一个插件 home 下的 bin/asr-helper。
+  const helperFile = perms?.helperPath
+    || (models?.bundledDir ? `${models.bundledDir.replace(/[\\/]+models[\\/]*$/, '')}/bin/asr-helper` : '')
   const [permBusy, setPermBusy] = useState(false)
 
   const loadPermissions = useCallback(async (request = false) => {
     setPermBusy(true)
     try {
-      const result = await rpc<{ mic: string; screen: boolean; supported: boolean }>('asr.permissions', { request })
-      if (result.ok) setPerms(result.value)
+      const result = await rpc<{ mic: string; screen: boolean; supported: boolean; helperPath?: string }>('asr.permissions', { request })
+      if (result.ok) {
+        setPerms(result.value)
+        // 系统不会弹屏幕录制的框，点了「请求权限」也只会静默失败：直接把引导弹窗打出来。
+        if (request && !result.value.screen) setPermGuide(true)
+      }
     } finally {
       setPermBusy(false)
     }
   }, [rpc])
 
-  const [restartingAsr, setRestartingAsr] = useState(false)
+  const openPermissionSettings = async () => {
+    await rpc<{ opened: boolean }>('asr.openPermissionSettings', {})
+  }
 
+  // 宿主自己请求：渲染进程先试 display-media（走 DSH 的进程身份），
+  // 再让 host 侧用 desktopCapturer 补一次；两步都是为了让系统框弹在 DSH 身上。
+  const requestScreenFromHost = async () => {
+    setPermBusy(true)
+    try {
+      try {
+        const stream = await navigator.mediaDevices.getDisplayMedia({ video: true })
+        stream.getTracks().forEach((track) => track.stop())
+      } catch {
+        // 宿主没实现 display-media handler 时会直接 reject，继续走下一条
+      }
+      const result = await rpc<{ ok: boolean; granted: boolean; error?: string }>('asr.requestScreenFromHost', {})
+      if (!result.ok) setPermHostNote(result.error?.message ?? '')
+      else if (!result.value.granted) setPermHostNote(t('panel.asr.perm.hostRequestFailed'))
+      await loadPermissions(false)
+    } finally {
+      setPermBusy(false)
+    }
+  }
+
+  const [permGuide, setPermGuide] = useState(false)
+  const [showDiag, setShowDiag] = useState(false)
+  const [permHostNote, setPermHostNote] = useState('')
+  const [copiedPath, setCopiedPath] = useState(false)
+  const permGuideSeen = useRef(false)
+
+  const [repairingAudio, setRepairingAudio] = useState(false)
+
+  // 系统捕获服务卡死时的一键修复：重启 replayd 再重新开始采集。
+  const repairAudio = async () => {
+    setRepairingAudio(true)
+    setNoticeError('')
+    try {
+      const result = await rpc<{ ok: boolean; message: string }>('asr.repairSystemAudio', {})
+      if (!result.ok) {
+        setNoticeError(result.error.message)
+        return
+      }
+      setNotice(result.value.message)
+      await loadAsr()
+    } finally {
+      setRepairingAudio(false)
+    }
+  }
+
+  const copyHelperPath = async (value: string) => {
+    if (!value) return
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopiedPath(true)
+      window.setTimeout(() => setCopiedPath(false), 1500)
+    } catch {
+      setCopiedPath(false)
+    }
+  }
+
+  // 第一次进「转写服务」且屏幕录制没开时，主动弹一次引导：不弹的话用户根本不知道要去系统设置里加。
+  useEffect(() => {
+    if (tab !== 'asr') return
+    if (!perms?.supported || perms.screen) return
+    if (permGuideSeen.current) return
+    permGuideSeen.current = true
+    setPermGuide(true)
+  }, [tab, perms])
+
+  // 授权到位就把弹窗收掉。
+  useEffect(() => {
+    if (perms?.screen) setPermGuide(false)
+  }, [perms?.screen])
+
+  const [restartingAsr, setRestartingAsr] = useState(false)
   const restartAsr = async () => {
     setRestartingAsr(true)
     setNoticeError('')
@@ -2508,6 +2600,80 @@ function ImportTimeInput({ value, max, onCommit }: {
     return t('panel.asr.hb.hoursAgo').replace('{s}', String(Math.round(seconds / 3600)))
   }
 
+  const renderPermissionGuide = () => {
+    const helperPath = helperFile
+    const hostApp = perms?.hostApp ?? ''
+    return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 60,
+        background: 'rgba(0,0,0,0.42)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 16,
+      }}
+      onClick={(event) => { if (event.target === event.currentTarget) setPermGuide(false) }}
+    >
+      <div style={{ ...cardStyle, width: 'min(430px, 100%)', maxHeight: '85vh', overflowY: 'auto', boxShadow: '0 18px 48px rgba(0,0,0,0.3)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ fontSize: FS.md, fontWeight: 600 }}>{t('panel.asr.perm.guide.title')}</span>
+          <span style={{ flex: '1 1 auto' }} />
+          <button type="button" style={buttonStyle} onClick={() => setPermGuide(false)}>✕</button>
+        </div>
+        <div style={{ ...smallStyle, marginTop: 8, lineHeight: 1.7 }}>{t('panel.asr.perm.guide.why')}</div>
+        <ol style={{ ...smallStyle, margin: '8px 0 0', paddingLeft: 18, lineHeight: 1.9 }}>
+          <li>{t('panel.asr.perm.guide.step1')}</li>
+          <li>{t('panel.asr.perm.guide.step2')}</li>
+        </ol>
+        <div style={{ ...smallStyle, marginTop: 10, fontWeight: 600 }}>{t('panel.asr.perm.guide.file')}</div>
+        <div style={{ marginTop: 4, padding: '6px 8px', borderRadius: RADIUS_CHIP, border: `1px solid ${BORDER}`, fontFamily: MONO, fontSize: FS.xs, userSelect: 'all', wordBreak: 'break-all' }}>
+          {hostApp || t('panel.asr.perm.guide.noPath')}
+        </div>
+        <div style={{ display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap' }}>
+          <button type="button" style={buttonStyle} onClick={() => void openPermissionSettings()}>{t('panel.asr.perm.openSettings')}</button>
+          {hostApp ? (
+            <button type="button" style={buttonStyle} onClick={() => void revealPath(hostApp)}>{t('panel.asr.perm.showApp')}</button>
+          ) : null}
+          {helperPath ? (
+            <button type="button" style={buttonStyle} onClick={() => void revealPath(helperPath)}>{t('panel.asr.perm.showFile')}</button>
+          ) : null}
+          <button type="button" style={buttonStyle} disabled={!helperPath} onClick={() => void copyHelperPath(helperPath)}>
+            {copiedPath ? t('panel.asr.perm.guide.copied') : t('panel.asr.perm.guide.copy')}
+          </button>
+        </div>
+        {permHostNote ? (
+          <div style={{ ...smallStyle, marginTop: 8, color: WARN, lineHeight: 1.6 }}>{permHostNote}</div>
+        ) : null}
+        <div style={{ display: 'flex', gap: 6, marginTop: 12, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            style={{ ...buttonStyle, fontWeight: 600 }}
+            disabled={permBusy}
+            onClick={() => void requestScreenFromHost()}
+          >
+            {t('panel.asr.perm.hostRequest')}
+          </button>
+          <button
+            type="button"
+            style={buttonStyle}
+            disabled={permBusy}
+            onClick={() => void loadPermissions(false)}
+          >
+            {permBusy ? t('panel.asr.perm.guide.checking') : t('panel.asr.perm.guide.done')}
+          </button>
+          <button type="button" style={buttonStyle} onClick={() => setPermGuide(false)}>{t('panel.asr.perm.guide.later')}</button>
+        </div>
+        <div style={{ ...smallStyle, marginTop: 10, lineHeight: 1.6 }}>{t('panel.asr.perm.guide.restart')}</div>
+      </div>
+    </div>
+    )
+  }
+
   const renderAsr = () => {
     const phase = asr?.phase ?? 'idle'
     const phaseColor = phase === 'running' ? SUCCESS : phase === 'failed' ? DANGER : CAPTION
@@ -2531,6 +2697,7 @@ function ImportTimeInput({ value, max, onCommit }: {
       addPath?: string
       name: string
       meta: string
+      codename: string
       badge: string
       tone: string
     }> = [
@@ -2538,7 +2705,8 @@ function ImportTimeInput({ value, max, onCommit }: {
         key: 'onnx-fp32',
         id: localSenseVoice?.id,
         offerId: localSenseVoice ? undefined : 'sensevoice-small',
-        name: 'sensevoice-small ONNX fp32',
+        name: t('panel.asr.model.universal'),
+        codename: 'sensevoice-small ONNX fp32',
         meta: `${t('panel.asr.metaCross')} · ${offer ? formatBytes(offer.bytesHint, true) : ''}`.trim(),
         badge: localSenseVoice?.id === models?.selectedId
           ? t('panel.asr.metaActive')
@@ -2553,7 +2721,8 @@ function ImportTimeInput({ value, max, onCommit }: {
         key: 'coreml-int8',
         id: coreml?.id,
         ...(coreml ? {} : coremlSuggestion ? { addPath: coremlSuggestion.path } : { offerId: 'sensevoice-coreml-int8' }),
-        name: 'SenseVoiceSmall_int8 苹果 Core ML',
+        name: t('panel.asr.model.coreml'),
+        codename: 'SenseVoiceSmall_int8 苹果 Core ML',
         meta: `${t('panel.asr.metaDefault')} · ${coremlOffer ? formatBytes(coremlOffer.bytesHint, true) : ''}`.trim(),
         badge: coreml?.id === models?.selectedId
           ? t('panel.asr.metaActive')
@@ -2623,6 +2792,35 @@ function ImportTimeInput({ value, max, onCommit }: {
                 {t('panel.asr.perm.grantedButSilent')}
               </div>
             ) : null}
+            {perms.supported && !perms.screen ? (
+              <div style={{ marginTop: 6 }}>
+                <div style={{ ...smallStyle, color: WARN, lineHeight: 1.6 }}>{t('panel.asr.perm.noPrompt')}</div>
+                <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+                  <button type="button" style={{ ...buttonStyle, fontWeight: 600 }} disabled={permBusy} onClick={() => void requestScreenFromHost()}>
+                    {t('panel.asr.perm.hostRequest')}
+                  </button>
+                  <button type="button" style={buttonStyle} onClick={() => void openPermissionSettings()}>
+                    {t('panel.asr.perm.openSettings')}
+                  </button>
+                  {perms.hostApp ? (
+                    <button type="button" style={buttonStyle} onClick={() => void revealPath(perms.hostApp ?? '')}>
+                      {t('panel.asr.perm.showApp')}
+                    </button>
+                  ) : null}
+                  {helperFile ? (
+                    <button type="button" style={buttonStyle} onClick={() => void revealPath(helperFile)}>
+                      {t('panel.asr.perm.showFile')}
+                    </button>
+                  ) : null}
+                </div>
+                <div style={{ ...smallStyle, marginTop: 6, userSelect: 'all', wordBreak: 'break-all', color: FG2 }}>
+                  {perms.hostApp || helperFile}
+                </div>
+                {permHostNote ? (
+                  <div style={{ ...smallStyle, marginTop: 6, color: WARN, lineHeight: 1.6 }}>{permHostNote}</div>
+                ) : null}
+              </div>
+            ) : null}
             <div style={{ ...smallStyle, marginTop: 6, lineHeight: 1.5 }}>{t('panel.asr.perm.hint')}</div>
           </div>
         ) : null}
@@ -2650,7 +2848,7 @@ function ImportTimeInput({ value, max, onCommit }: {
               <div key={row.key} style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 5, fontSize: FS.xs }}>
                 <span style={{ width: 8, height: 8, borderRadius: RADIUS_CHIP, background: color, flex: '0 0 auto' }} />
                 <span style={{ minWidth: 0 }}>{row.label}</span>
-                {asr?.buffers ? (
+                {showDiag && asr?.buffers ? (
                   <span style={{ fontFamily: MONO, color: FG2, fontVariantNumeric: 'tabular-nums' }}>
                     {row.key === 'mic' ? asr.buffers.mic : asr.buffers.system} {t('panel.asr.health.perMin')}
                     {' · '}
@@ -2665,6 +2863,14 @@ function ImportTimeInput({ value, max, onCommit }: {
           {asr?.audio?.system === 'dead' ? (
             <div style={{ ...smallStyle, marginTop: 6, color: DANGER, lineHeight: 1.5 }}>
               {t('panel.asr.health.systemDeadHint')}
+            </div>
+          ) : null}
+          {perms?.screen && asr?.audio?.system === 'dead' ? (
+            <div style={{ marginTop: 6 }}>
+              <button type="button" style={buttonStyle} disabled={repairingAudio} onClick={() => void repairAudio()}>
+                {repairingAudio ? t('panel.asr.repair.busy') : t('panel.asr.repair')}
+              </button>
+              <div style={{ ...smallStyle, marginTop: 4, lineHeight: 1.5 }}>{t('panel.asr.repair.hint')}</div>
             </div>
           ) : null}
           {(asr?.inputs?.length ?? 0) > 0 ? (
@@ -2692,7 +2898,7 @@ function ImportTimeInput({ value, max, onCommit }: {
             <span style={{ fontSize: FS.sm, fontWeight: 600 }}>{t('panel.asr.hb.title')}</span>
             <span style={{ ...smallStyle, color: hbColor }}>{hbLabel}</span>
             <span style={{ flex: '1 1 auto' }} />
-            {(['minute', 'hour', 'day'] as const).map((mode) => (
+            {showDiag ? (['minute', 'hour', 'day'] as const).map((mode) => (
               <button
                 key={mode}
                 type="button"
@@ -2704,7 +2910,7 @@ function ImportTimeInput({ value, max, onCommit }: {
               >
                 {t(`panel.asr.mem.range.${mode}`)}
               </button>
-            ))}
+            )) : null}
             <button
               type="button"
               style={buttonStyle}
@@ -2713,7 +2919,11 @@ function ImportTimeInput({ value, max, onCommit }: {
             >
               {restartingAsr ? t('panel.asr.hb.restarting') : t('panel.asr.hb.restart')}
             </button>
+            <button type="button" style={buttonStyle} onClick={() => setShowDiag(!showDiag)}>
+              {showDiag ? t('panel.asr.diag.hide') : t('panel.asr.diag.show')}
+            </button>
           </div>
+          {showDiag ? (<>
           <div style={{ display: 'grid', gridTemplateColumns: '72px minmax(0, 1fr)', columnGap: 8, marginTop: 6, fontSize: FS.xs, lineHeight: 1.7 }}>
             <span style={{ color: CAPTION }}>{t('panel.asr.hb.event')}</span>
             <span style={{ fontFamily: MONO, fontVariantNumeric: 'tabular-nums' }}>{ageText(heartbeat?.eventAgeSec)}</span>
@@ -2743,6 +2953,7 @@ function ImportTimeInput({ value, max, onCommit }: {
             />
           ) : null}
           <div style={{ ...smallStyle, marginTop: 6, lineHeight: 1.45 }}>{t('panel.asr.hb.hint')}</div>
+          </>) : null}
         </div>
 
         <div style={{ ...cardStyle, marginTop: 8 }}>
@@ -2770,6 +2981,7 @@ function ImportTimeInput({ value, max, onCommit }: {
               return (
                 <label
                   key={choice.key}
+                  title={choice.codename}
                   style={{
                     display: 'grid',
                     gridTemplateColumns: '16px minmax(0, 1fr) auto',
@@ -2886,16 +3098,22 @@ function ImportTimeInput({ value, max, onCommit }: {
             <button type="button" style={buttonStyle} disabled={restartingAsr} onClick={() => void restartAsr()}>
               {restartingAsr ? t('panel.asr.hb.restarting') : t('panel.asr.mem.restart')}
             </button>
+            <button type="button" style={buttonStyle} onClick={() => setShowDiag(!showDiag)}>
+              {showDiag ? t('panel.asr.diag.hide') : t('panel.asr.diag.show')}
+            </button>
           </div>
-          <MemoryTimeline
-            samples={asr?.memory ?? []}
-            day={memoryDay}
-            range={memoryRange}
-            onRange={(next) => setMemoryRange(next)}
-            t={t}
-          />
-          <div style={{ ...smallStyle, marginTop: 6, lineHeight: 1.45 }}>{t('panel.asr.memoryHint')}</div>
+          {showDiag ? (<>
+            <MemoryTimeline
+              samples={asr?.memory ?? []}
+              day={memoryDay}
+              range={memoryRange}
+              onRange={(next) => setMemoryRange(next)}
+              t={t}
+            />
+            <div style={{ ...smallStyle, marginTop: 6, lineHeight: 1.45 }}>{t('panel.asr.memoryHint')}</div>
+          </>) : null}
         </div>
+        {permGuide ? renderPermissionGuide() : null}
       </div>
     )
   }
