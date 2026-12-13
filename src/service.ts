@@ -4,7 +4,7 @@
  * Everything is read-only on the notta log root; minutes + selection state live
  * under the plugin's own `home` directory.
  */
-import { existsSync, mkdirSync, statSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 
@@ -523,7 +523,15 @@ export class MeetingService {
       meetings = parseMeetings(output, { start: from, end: to }, allowSplit)
     } catch (error) {
       const detail = error instanceof AiOutputError ? error.message : '模型输出无法解析'
-      throw new MeetingError('AI_OUTPUT', detail, '可以重试；若连续失败，换一个模型或在插件配置里指定 provider / model。')
+      const rawLogPath = dumpRawAiOutput(this.config.home, {
+        day,
+        range: `${formatClock(from)}–${formatClock(to)}`,
+        model: `${route.provider}/${route.model}`,
+        error: detail,
+        output,
+      })
+      const logHint = rawLogPath ? `；原始输出已落盘：${rawLogPath}` : ''
+      throw new MeetingError('AI_OUTPUT', detail, `可以重试；若连续失败，换一个模型或在插件配置里指定 provider / model${logHint}。`)
     }
     const now = new Date().toISOString()
     const sourceNote = `本地 ASR 转写（${formatClock(from)}–${formatClock(to)}）`
@@ -812,5 +820,32 @@ export class MeetingService {
 
   stamp(iso: string): string {
     return formatStamp(iso, this.config.timeZone)
+  }
+}
+
+/**
+ * 模型返回无法解析为纪要 JSON 时，把原始输出追加到 `<home>/ai-raw.log`，
+ * 便于定位是裸换行、截断还是思考内容混入。失败静默返回 null，不影响原报错。
+ */
+export function dumpRawAiOutput(
+  home: string,
+  entry: { day: string; range: string; model: string; error: string; output: string },
+): string | null {
+  try {
+    mkdirSync(home, { recursive: true })
+    const file = path.join(home, 'ai-raw.log')
+    const maxChars = 200_000
+    const body = entry.output.length > maxChars
+      ? `${entry.output.slice(0, maxChars)}\n... [truncated ${entry.output.length - maxChars} chars]`
+      : entry.output
+    const block = [
+      `===== ${new Date().toISOString()} | day=${entry.day} | range=${entry.range} | model=${entry.model} | len=${entry.output.length} | error=${entry.error} =====`,
+      body,
+      '',
+    ].join('\n')
+    appendFileSync(file, block, 'utf8')
+    return file
+  } catch {
+    return null
   }
 }

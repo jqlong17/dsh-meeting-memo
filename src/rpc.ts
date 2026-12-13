@@ -40,6 +40,7 @@ import { listMinutesDays } from './minutes.ts'
 import { deleteSkill, readSkills, saveSkill, selectSkill } from './skills.ts'
 import { MeetingError } from './service.ts'
 import type { MeetingService } from './service.ts'
+import { checkConnectionAuthRejection, type ConnectionLike } from './dsh-auth.ts'
 
 export const ROUTE_PREFIX = '/dsh-mm'
 const RPC_PATH = `${ROUTE_PREFIX}/rpc`
@@ -912,6 +913,7 @@ function requireJobs(jobs: MinutesJobStore | undefined): MinutesJobStore {
 
 interface RouteBridge {
   handle?: (op: string, payload: Record<string, unknown>) => unknown
+  auth?: (req: IncomingMessage) => number | undefined
   owner?: symbol
   registered?: boolean
 }
@@ -1001,16 +1003,20 @@ export function registerMeetingRoutes(
   service: MeetingService,
   jobs?: MinutesJobStore,
   asr?: { models: AsrModelRegistry; runtime: AsrRuntime; downloads?: ModelDownloads; imports?: ImportService },
+  getAuthConnection?: () => ConnectionLike | undefined,
 ): () => void {
   const bridge = routeBridge()
   const owner = Symbol('meeting-minutes-route')
+  const resolveConnection = getAuthConnection ?? (() => (ctx as unknown as { connection?: ConnectionLike }).connection)
   bridge.handle = (op, payload) => dispatch(service, jobs, asr, op, payload)
+  bridge.auth = (req) => checkConnectionAuthRejection(resolveConnection(), req)
   bridge.owner = owner
 
   if (bridge.registered) {
     return () => {
       if (bridge.owner !== owner) return
       bridge.handle = undefined
+      bridge.auth = undefined
       bridge.owner = undefined
     }
   }
@@ -1020,7 +1026,13 @@ export function registerMeetingRoutes(
     kind: 'prefix',
     path: ROUTE_PREFIX,
     handler: async (req: IncomingMessage, res: ServerResponse) => {
-      const rejection = ctx.connection.requestRejection(req)
+      let rejection: number | undefined
+      try {
+        const auth = routeBridge().auth ?? ((r: IncomingMessage) => checkConnectionAuthRejection(resolveConnection(), r))
+        rejection = auth(req)
+      } catch {
+        rejection = 403
+      }
       if (rejection !== undefined) {
         res.statusCode = rejection
         res.end()

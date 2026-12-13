@@ -24,6 +24,7 @@ import { MinutesJobStore } from './jobs.ts'
 import { join } from 'node:path'
 
 import { registerMeetingRoutes } from './rpc.ts'
+import type { ConnectionLike } from './dsh-auth.ts'
 import { ImportService } from './import-service.ts'
 import { MeetingError, MeetingService } from './service.ts'
 
@@ -132,18 +133,34 @@ export function apply(ctx: Context, rawConfig?: unknown): void {
   })
 
   ctx.inject(['connection', 'webServer'], (scope: Context) => {
+    // DSH 0.2.3+ / 0.3.0 中 connection.admit(facts) 内部会读取 connection.authentication。
+    // 不能写进顶层必选 inject（旧版 DSH ≤0.2.2 无此服务会整插件不加载），
+    // 用独立子作用域按需注入：有此服务时把带权限的 scope.connection 交给 admit()。
+    let authConnection: ConnectionLike | undefined = (scope as unknown as { connection?: ConnectionLike }).connection
+    try {
+      scope.inject(['connection', 'connection.authentication'], (authScope: Context) => {
+        authConnection = (authScope as unknown as { connection?: ConnectionLike }).connection
+      })
+    } catch {
+      // 旧版宿主无 connection.authentication 时沿用 scope.connection
+    }
+    const getAuthConnection = (): ConnectionLike | undefined => authConnection
+
     // 离线导入：复用同一个 helper 与当前选中的模型；helper 路径按运行态解析
-  // 启动时把上次取消/崩溃留下的临时音轨清掉
-  ImportService.sweepTempFiles()
-  ImportService.sweepTrash(service.config.home)
-  const importService = new ImportService(
-    service,
-    join(service.config.home, 'bin', 'asr-helper'),
-    () => asrModels.selected()?.path ?? '',
-    () => asr.status().language ?? 'zhen',
-  )
-  scope.effect(() => registerMeetingRoutes(scope, service, jobs, { models: asrModels, runtime: asr, downloads, imports: importService }), 'meeting-minutes: panel rpc')
-    scope.effect(() => registerMobile(scope, service, importService), 'meeting-minutes: mobile page')
+    // 启动时把上次取消/崩溃留下的临时音轨清掉
+    ImportService.sweepTempFiles()
+    ImportService.sweepTrash(service.config.home)
+    const importService = new ImportService(
+      service,
+      join(service.config.home, 'bin', 'asr-helper'),
+      () => asrModels.selected()?.path ?? '',
+      () => asr.status().language ?? 'zhen',
+    )
+    scope.effect(
+      () => registerMeetingRoutes(scope, service, jobs, { models: asrModels, runtime: asr, downloads, imports: importService }, getAuthConnection),
+      'meeting-minutes: panel rpc',
+    )
+    scope.effect(() => registerMobile(scope, service, importService, getAuthConnection), 'meeting-minutes: mobile page')
   })
 
   ctx.inject(['tools'], (scope: Context) => {

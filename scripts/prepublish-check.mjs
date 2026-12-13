@@ -54,6 +54,24 @@ step('测试', () => {
 
 step('客户端冒烟', () => run(['scripts/check-client.mjs']))
 
+step('发包文件清单包含 native 与产物', () => {
+  const raw = execFileSync('npm', ['pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  const jsonStart = raw.search(/^\[\s*$/m)
+  if (jsonStart < 0) throw new Error('未能从 npm pack --dry-run --json 解析文件清单')
+  const info = JSON.parse(raw.slice(jsonStart))
+  const files = new Set((info?.[0]?.files ?? []).map((item) => item.path))
+  const required = [
+    'native/asr-helper.swift',
+    'native/splitter.swift',
+    'native/bridge.h',
+    'native/embed.swift',
+    'lib/index.js',
+    'lib/client.js',
+  ]
+  const missing = required.filter((item) => !files.has(item))
+  if (missing.length) throw new Error(`npm pack 缺少关键文件：${missing.join(', ')}`)
+})
+
 function listTests() {
   const dir = path.join(root, 'tests')
   return execFileSync('ls', [dir], { encoding: 'utf8' })

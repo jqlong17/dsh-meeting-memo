@@ -194,6 +194,175 @@ export function mergeMeetings(meetings: ParsedMeeting[], range: PromptRange): Pa
 }
 
 /**
+ * 转义 JSON 字符串字面量内部的裸控制字符（\n / \r / \t / 0x00-0x1F）。
+ * 模型在多行 Markdown 的 content 字段中经常直接输出真实换行或制表符，导致 JSON.parse 失败。
+ */
+export function escapeControlCharsInJsonStrings(input: string): string {
+  let out = ''
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]
+    if (!inString) {
+      if (ch === '"') inString = true
+      out += ch
+      continue
+    }
+    if (escaped) {
+      out += ch
+      escaped = false
+      continue
+    }
+    if (ch === '\\') {
+      out += ch
+      escaped = true
+      continue
+    }
+    if (ch === '"') {
+      inString = false
+      out += ch
+      continue
+    }
+    const code = ch.charCodeAt(0)
+    if (code === 0x0a) out += '\\n'
+    else if (code === 0x0d) out += '\\r'
+    else if (code === 0x09) out += '\\t'
+    else if (code < 0x20) out += `\\u${code.toString(16).padStart(4, '0')}`
+    else out += ch
+  }
+  return out
+}
+
+/**
+ * 兜底修复字符串值内部偶发的未转义双引号（仅在常规解析失败时启用）。
+ * 判定规则：合法的 JSON 字符串闭合引号后跳过空白，必然紧跟 `:`、`}`、`]`、文件结尾，
+ * 或 `,` 后跟合法 JSON token 起始符；否则视为字符串内部正文引号并转义。
+ */
+function repairUnescapedQuotesInJsonStrings(input: string): string {
+  let out = ''
+  let inString = false
+  let escaped = false
+  const isClosingQuote = (idx: number): boolean => {
+    let j = idx + 1
+    while (j < input.length && /\s/.test(input[j])) j += 1
+    if (j >= input.length) return true
+    const next = input[j]
+    if (next === ':' || next === '}' || next === ']') return true
+    if (next === ',') {
+      let k = j + 1
+      while (k < input.length && /\s/.test(input[k])) k += 1
+      if (k >= input.length) return false
+      const afterComma = input[k]
+      return afterComma === '"' || afterComma === '{' || afterComma === '['
+        || afterComma === 't' || afterComma === 'f' || afterComma === 'n'
+        || afterComma === '-' || (afterComma >= '0' && afterComma <= '9')
+    }
+    return false
+  }
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]
+    if (!inString) {
+      if (ch === '"') inString = true
+      out += ch
+      continue
+    }
+    if (escaped) {
+      out += ch
+      escaped = false
+      continue
+    }
+    if (ch === '\\') {
+      out += ch
+      escaped = true
+      continue
+    }
+    if (ch === '"') {
+      if (isClosingQuote(i)) {
+        inString = false
+        out += ch
+      } else {
+        out += '\\"'
+      }
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/**
+ * 按 JSON 词法提取所有顶层平衡对象片段（跳过字符串内部花括号），
+ * 解决模型前后带解释文字或连吐两遍 JSON 时 `indexOf/lastIndexOf` 截错边界的问题。
+ */
+export function extractBalancedJsonObjects(input: string): string[] {
+  const results: string[] = []
+  let inString = false
+  let escaped = false
+  let depth = 0
+  let start = -1
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i
+      depth += 1
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1
+        if (depth === 0 && start >= 0) {
+          results.push(input.slice(start, i + 1))
+          start = -1
+        }
+      }
+    }
+  }
+  return results
+}
+
+function tryParseJsonCandidate(candidate: string): unknown | undefined {
+  try {
+    return JSON.parse(candidate)
+  } catch {
+    // 继续走降级修复
+  }
+  const escapedCtrl = escapeControlCharsInJsonStrings(candidate)
+  try {
+    return JSON.parse(escapedCtrl)
+  } catch {
+    // 继续尝试未转义引号修复
+  }
+  try {
+    return JSON.parse(repairUnescapedQuotesInJsonStrings(escapedCtrl))
+  } catch {
+    return undefined
+  }
+}
+
+function extractMeetingsFromParsed(parsed: unknown, range: PromptRange): ParsedMeeting[] {
+  const record = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {}
+  const list = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(record.meetings) ? record.meetings : []
+  return list
+    .map((item) => parseMeeting(item, range))
+    .filter((item): item is ParsedMeeting => item !== null)
+    .sort((a, b) => a.start - b.start)
+}
+
+/**
  * Parse the model reply into clamped meetings.
  * @param text raw model text (may contain a fenced block or prose)
  * @param range the user's selection; a single meeting always spans it
@@ -204,20 +373,33 @@ export function parseMeetings(text: string, range: PromptRange, allowSplit: bool
   const first = cleaned.indexOf('{')
   const last = cleaned.lastIndexOf('}')
   if (first < 0 || last <= first) throw new AiOutputError('模型没有返回 JSON 对象')
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(cleaned.slice(first, last + 1))
-  } catch {
-    throw new AiOutputError('模型返回的 JSON 无法解析')
+
+  const candidates: string[] = []
+  const seen = new Set<string>()
+  const push = (value: string): void => {
+    const trimmed = value.trim()
+    if (!trimmed || seen.has(trimmed)) return
+    seen.add(trimmed)
+    candidates.push(trimmed)
   }
-  const record = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {}
-  const list = Array.isArray(parsed)
-    ? parsed
-    : Array.isArray(record.meetings) ? record.meetings : []
-  const meetings = list
-    .map((item) => parseMeeting(item, range))
-    .filter((item): item is ParsedMeeting => item !== null)
-    .sort((a, b) => a.start - b.start)
-  if (!meetings.length) throw new AiOutputError('模型没有给出可用的记录')
-  return allowSplit ? meetings : mergeMeetings(meetings, range)
+
+  for (const obj of extractBalancedJsonObjects(cleaned)) push(obj)
+  push(cleaned.slice(first, last + 1))
+  if (cleaned !== text) {
+    for (const obj of extractBalancedJsonObjects(text)) push(obj)
+  }
+
+  let anyParsed = false
+  for (const candidate of candidates) {
+    const parsed = tryParseJsonCandidate(candidate)
+    if (parsed === undefined) continue
+    anyParsed = true
+    const meetings = extractMeetingsFromParsed(parsed, range)
+    if (meetings.length) {
+      return allowSplit ? meetings : mergeMeetings(meetings, range)
+    }
+  }
+
+  if (!anyParsed) throw new AiOutputError('模型返回的 JSON 无法解析')
+  throw new AiOutputError('模型没有给出可用的记录')
 }

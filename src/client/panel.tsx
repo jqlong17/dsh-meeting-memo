@@ -273,6 +273,7 @@ export function Panel(props: PanelProps) {
   const [minutesLoading, setMinutesLoading] = useState(false)
   const [jobs, setJobs] = useState<JobDTO[]>([])
   const [models, setModels] = useState<AsrModelsPayload | null>(null)
+  const [modelsError, setModelsError] = useState<string | null>(null)
   const [modelPath, setModelPath] = useState('')
   const [asr, setAsr] = useState<AsrStatusDTO | null>(null)
   const [minutesMode, setMinutesMode] = useState<'week' | 'all' | 'day'>('week')
@@ -1356,7 +1357,12 @@ export function Panel(props: PanelProps) {
 
   const loadModels = useCallback(async () => {
     const result = await rpc<AsrModelsPayload>('models.list')
-    if (result.ok) setModels(result.value)
+    if (result.ok) {
+      setModels(result.value)
+      setModelsError(null)
+    } else {
+      setModelsError(result.error.message || '读取模型列表失败')
+    }
   }, [rpc])
 
   const loadAsr = useCallback(async () => {
@@ -2690,6 +2696,8 @@ function ImportTimeInput({ value, max, onCommit }: {
     const coremlPending = Boolean(coremlDownload && coremlDownload.status === 'running' && !coreml)
     const onnxReady = Boolean(localSenseVoice?.usable || offer?.present)
     const onnxPending = Boolean(download && download.status === 'running' && !localSenseVoice)
+    const isOnnxActive = Boolean(localSenseVoice?.id && models?.selectedId && localSenseVoice.id === models.selectedId)
+    const isCoremlActive = Boolean(coreml?.id && models?.selectedId && coreml.id === models.selectedId)
     const modelChoices: Array<{
       key: string
       id?: string
@@ -2707,15 +2715,15 @@ function ImportTimeInput({ value, max, onCommit }: {
         offerId: localSenseVoice ? undefined : 'sensevoice-small',
         name: t('panel.asr.model.universal'),
         codename: 'sensevoice-small ONNX fp32',
-        meta: `${t('panel.asr.metaCross')} · ${offer ? formatBytes(offer.bytesHint, true) : ''}`.trim(),
-        badge: localSenseVoice?.id === models?.selectedId
+        meta: `${t('panel.asr.metaCross')}${offer ? ` · ${formatBytes(offer.bytesHint, true)}` : ''}`.trim(),
+        badge: isOnnxActive
           ? t('panel.asr.metaActive')
           : onnxPending
             ? t('panel.asr.downloading')
             : onnxReady
               ? t('panel.asr.metaReady')
               : t('panel.asr.metaDownload'),
-        tone: onnxReady || localSenseVoice?.id === models?.selectedId ? FG2 : WARN,
+        tone: onnxReady || isOnnxActive ? FG2 : WARN,
       },
       {
         key: 'coreml-int8',
@@ -2723,15 +2731,15 @@ function ImportTimeInput({ value, max, onCommit }: {
         ...(coreml ? {} : coremlSuggestion ? { addPath: coremlSuggestion.path } : { offerId: 'sensevoice-coreml-int8' }),
         name: t('panel.asr.model.coreml'),
         codename: 'SenseVoiceSmall_int8 苹果 Core ML',
-        meta: `${t('panel.asr.metaDefault')} · ${coremlOffer ? formatBytes(coremlOffer.bytesHint, true) : ''}`.trim(),
-        badge: coreml?.id === models?.selectedId
+        meta: `${t('panel.asr.metaDefault')}${coremlOffer ? ` · ${formatBytes(coremlOffer.bytesHint, true)}` : ''}`.trim(),
+        badge: isCoremlActive
           ? t('panel.asr.metaActive')
           : coremlPending
             ? t('panel.asr.downloading')
             : coremlReady
               ? t('panel.asr.metaReady')
               : t('panel.asr.metaDownload'),
-        tone: coremlReady || coreml?.id === models?.selectedId ? FG2 : WARN,
+        tone: coremlReady || isCoremlActive ? FG2 : WARN,
       },
     ]
     return (
@@ -2975,7 +2983,33 @@ function ImportTimeInput({ value, max, onCommit }: {
           <div style={{ ...smallStyle, marginTop: 3, lineHeight: 1.45 }}>{t('panel.asr.modelHint')}</div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
-            {modelChoices.map((choice) => {
+            {!models ? (
+              <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                padding: '8px 10px',
+                borderRadius: RADIUS,
+                border: `1px solid ${BORDER}`,
+                background: BG2,
+                fontSize: FS.xs,
+                color: modelsError ? DANGER : CAPTION,
+              }}>
+                <span style={{ flex: '1 1 auto', minWidth: 0, lineHeight: 1.5 }}>
+                  {modelsError ? `${t('panel.asr.modelsFailed')}：${modelsError}` : t('panel.asr.modelsLoading')}
+                </span>
+                <button
+                  type="button"
+                  style={buttonStyle}
+                  onClick={() => {
+                    void loadModels()
+                    void loadAsr()
+                  }}
+                >
+                  {t('panel.asr.modelsRetry')}
+                </button>
+              </div>
+            ) : modelChoices.map((choice) => {
               const active = choice.id ? current?.id === choice.id : false
               const pending = Boolean(download && download.status === 'running' && !choice.id)
               return (

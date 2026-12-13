@@ -20,6 +20,7 @@ import type { Context } from '@deepseek-ai/cordis'
 
 import type { MeetingService } from './service.ts'
 import type { ImportService } from './import-service.ts'
+import { checkConnectionAuthRejection, type AdmissionRequest, type ConnectionLike } from './dsh-auth.ts'
 import { formatClock } from './lifelog.ts'
 
 /** 必须和 package.json 的 dsh.mobile.path 完全一致。 */
@@ -494,15 +495,17 @@ export function registerMobile(
   ctx: Context,
   service: MeetingService,
   importService?: ImportService,
+  getAuthConnection?: () => ConnectionLike | undefined,
 ): () => void {
   const webServer = (ctx as unknown as { webServer?: { register?: (spec: unknown) => () => void } }).webServer
   if (!webServer || typeof webServer.register !== 'function') return () => {}
   const home = service.config.home
+  const resolveConnection = getAuthConnection ?? (() => (ctx as unknown as { connection?: ConnectionLike }).connection)
 
   return webServer.register({
     kind: 'prefix',
     path: MOBILE_CHANNEL,
-    handler: async (req: { method?: string; url?: string }, res: {
+    handler: async (req: AdmissionRequest, res: {
       writeHead: (status: number, headers: Record<string, string>) => void
       end: (body?: string) => void
     }) => {
@@ -511,14 +514,16 @@ export function registerMobile(
         res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' })
         res.end(body)
       }
-      const connection = (ctx as unknown as {
-        connection?: { requestRejection?: (req: unknown) => number | undefined }
-      }).connection
 
       // ① 换 token：这条要过 DSH 认证，App 的 URLSession 带 cookie
       if (url.pathname === `${MOBILE_CHANNEL}/token`) {
         if (req.method !== 'POST') return send(405, 'method not allowed')
-        const rejection = connection?.requestRejection?.(req)
+        let rejection: number | undefined
+        try {
+          rejection = checkConnectionAuthRejection(resolveConnection(), req)
+        } catch {
+          rejection = 403
+        }
         if (rejection !== undefined) return send(rejection, 'unauthorized')
         const minted = mintToken(home)
         return send(

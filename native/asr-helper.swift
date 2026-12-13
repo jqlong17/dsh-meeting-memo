@@ -341,6 +341,7 @@ func defaultInputID() -> AudioDeviceID? {
 
 // MARK: - 声纹
 
+#if HAS_SHERPA
 /// CAM++ 之类的声纹模型：把一段音频压成定长向量。
 final class SpeakerEmbedder {
     private var extractor: OpaquePointer?
@@ -390,6 +391,7 @@ final class SpeakerEmbedder {
         SherpaOnnxOnlineStreamInputFinished(stream)
         guard SherpaOnnxSpeakerEmbeddingExtractorIsReady(extractor, stream) != 0 else { return nil }
         guard let vector = SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding(extractor, stream) else { return nil }
+        defer { SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding(vector) }
         var bytes: [UInt8] = []
         bytes.reserveCapacity(dim * 2)
         for i in 0..<dim {
@@ -400,6 +402,15 @@ final class SpeakerEmbedder {
         return Data(bytes).base64EncodedString()
     }
 }
+#else
+/// 未安装 sherpa-onnx C API 运行时时的空实现：录音与 Core ML 转写照常工作，仅关闭在线声纹。
+final class SpeakerEmbedder {
+    private(set) var dim = 0
+    init?(model: String) { return nil }
+    func vector(_ samples: [Float]) -> [Float]? { return nil }
+    func embedding(_ samples: [Float]) -> String? { return nil }
+}
+#endif
 
 /// Float32 → Float16 的位转换（只需要存，不需要还原精度）。
 func floatToHalf(_ value: Float) -> UInt16 {

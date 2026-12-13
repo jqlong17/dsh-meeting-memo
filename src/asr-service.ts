@@ -3,7 +3,7 @@
  * closing the sidebar does not stop recording.
  */
 import { execFile, execFileSync, spawn } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,7 +15,7 @@ import { audioHealthOf, audioNeedsRestart, type AudioHealth } from './audio-heal
 import { setAssignment } from './speaker-assignments.ts'
 import { buildCentroids, decodeEmbedding, matchSpeaker, type CentroidSet } from './speaker-live.ts'
 import { readLabels } from './speaker-labels.ts'
-import { sherpaCommand, sherpaReady, transcribeWav } from './sherpa.ts'
+import { sherpaCommand, sherpaHome, sherpaReady, transcribeWav } from './sherpa.ts'
 
 /**
  * 采集助手的 stderr 里带着绝对路径和英文底层错误，直接顶到面板上会吓到用户。
@@ -1135,37 +1135,114 @@ export class AsrRuntime {
   }
 
   private async ensureHelper(): Promise<string> {
-    const source = path.join(this.root, 'native', 'asr-helper.swift')
-    if (!existsSync(source)) throw new Error(`找不到采集助手源码：${source}`)
+    const nativeDir = path.join(this.root, 'native')
+    const helperSource = path.join(nativeDir, 'asr-helper.swift')
+    const splitterSource = path.join(nativeDir, 'splitter.swift')
+    const bridgeHeader = path.join(nativeDir, 'bridge.h')
+    if (!existsSync(helperSource)) throw new Error(`找不到采集助手源码：${helperSource}`)
+    if (!existsSync(splitterSource)) throw new Error(`找不到声纹切分源码：${splitterSource}`)
+
     const outDir = path.join(this.home, 'bin')
     mkdirSync(outDir, { recursive: true })
     const binary = path.join(outDir, 'asr-helper')
-    const sourceTime = statSync(source).mtimeMs
+    const metaFile = path.join(outDir, '.asr-helper.meta')
+
+    const sherpaRoot = sherpaHome(this.home)
+    const hasSherpa = sherpaCApiReady(sherpaRoot) && existsSync(bridgeHeader)
+    const expectedMeta = `sherpa=${hasSherpa ? '1' : '0'}`
+
+    const sourceTimes = [statSync(helperSource).mtimeMs, statSync(splitterSource).mtimeMs]
+    if (hasSherpa) sourceTimes.push(statSync(bridgeHeader).mtimeMs)
+    const latestSourceTime = Math.max(...sourceTimes)
     const binaryTime = existsSync(binary) ? statSync(binary).mtimeMs : 0
-    if (binaryTime >= sourceTime) {
+    const recordedMeta = existsSync(metaFile) ? readFileSync(metaFile, 'utf8').trim() : ''
+    // 老版本通过 build-native.sh 编译的二进制没有 meta 文件，只要时间戳足够新仍继续沿用
+    const metaMatches = !recordedMeta || recordedMeta === expectedMeta
+    if (binaryTime >= latestSourceTime && metaMatches) {
       this.helperPath = binary
       return binary
     }
-    await new Promise<void>((resolve, reject) => {
-      const compile = spawn('swiftc', [
-        '-O', '-o', binary, source,
-        '-framework', 'AVFoundation',
-        '-framework', 'CoreML',
-        '-framework', 'ScreenCaptureKit',
-        '-framework', 'CoreMedia',
-        '-framework', 'AudioToolbox',
-      ], { stdio: ['ignore', 'pipe', 'pipe'] })
-      let err = ''
-      compile.stderr?.on('data', (chunk) => { err += String(chunk) })
-      compile.on('error', reject)
-      compile.on('exit', (code) => {
-        if (code === 0) resolve()
-        else reject(new Error(err.trim().slice(0, 500) || `swiftc 退出 ${code}`))
+
+    const stamp = `${process.pid}-${Date.now()}`
+    const mergedSource = path.join(os.tmpdir(), `dsh-asr-helper-${stamp}.swift`)
+    const tmpBinary = path.join(os.tmpdir(), `dsh-asr-helper-${stamp}.bin`)
+    try {
+      const merged = `${readFileSync(splitterSource, 'utf8')}\n\n${readFileSync(helperSource, 'utf8')}`
+      writeFileSync(mergedSource, merged, 'utf8')
+      const args = buildHelperCompileArgs({
+        mergedSource,
+        outputBinary: tmpBinary,
+        hasSherpa,
+        bridgeHeader,
+        sherpaRoot,
       })
-    })
+      await new Promise<void>((resolve, reject) => {
+        const compile = spawn('swiftc', args, { stdio: ['ignore', 'pipe', 'pipe'] })
+        let err = ''
+        compile.stderr?.on('data', (chunk) => { err += String(chunk) })
+        compile.on('error', reject)
+        compile.on('exit', (code) => {
+          if (code === 0) resolve()
+          else reject(new Error(err.trim().slice(0, 500) || `swiftc 退出 ${code}`))
+        })
+      })
+      // macOS 按路径缓存代码签名：先对临时产物签名，复制到位后再签一次，避免 SIGKILL (137)
+      const signIdentity = (process.env.MEETING_HELPER_SIGN_IDENTITY || '-').trim() || '-'
+      try { execFileSync('codesign', ['--force', '--sign', signIdentity, tmpBinary], { stdio: 'ignore' }) } catch { /* ignore */ }
+      copyFileSync(tmpBinary, binary)
+      chmodSync(binary, 0o755)
+      try { execFileSync('codesign', ['--force', '--sign', signIdentity, binary], { stdio: 'ignore' }) } catch { /* ignore */ }
+      writeFileSync(metaFile, `${expectedMeta}\n`, 'utf8')
+    } finally {
+      for (const temp of [mergedSource, tmpBinary]) {
+        try { if (existsSync(temp)) unlinkSync(temp) } catch { /* ignore */ }
+      }
+    }
     this.helperPath = binary
     return binary
   }
+}
+
+/** 判断 sherpa-onnx C API 头文件与动态库是否齐全（用于决定是否编译在线声纹支持）。 */
+export function sherpaCApiReady(runtimeRoot: string): boolean {
+  return existsSync(path.join(runtimeRoot, 'include', 'sherpa-onnx', 'c-api', 'c-api.h'))
+    && existsSync(path.join(runtimeRoot, 'lib'))
+}
+
+/** 构造 swiftc 编译参数（与 scripts/build-native.sh 保持一致，纯函数便于单测）。 */
+export function buildHelperCompileArgs(opts: {
+  mergedSource: string
+  outputBinary: string
+  hasSherpa: boolean
+  bridgeHeader: string
+  sherpaRoot: string
+}): string[] {
+  const args = ['-O']
+  if (opts.hasSherpa) {
+    const incDir = path.join(opts.sherpaRoot, 'include')
+    const libDir = path.join(opts.sherpaRoot, 'lib')
+    args.push(
+      '-DHAS_SHERPA',
+      '-import-objc-header', opts.bridgeHeader,
+      '-o', opts.outputBinary,
+      opts.mergedSource,
+      '-I', incDir,
+      '-L', libDir,
+      '-lsherpa-onnx-c-api',
+      '-Xlinker', '-rpath', '-Xlinker', libDir,
+    )
+  } else {
+    args.push('-o', opts.outputBinary, opts.mergedSource)
+  }
+  args.push(
+    '-framework', 'AVFoundation',
+    '-framework', 'CoreAudio',
+    '-framework', 'CoreML',
+    '-framework', 'ScreenCaptureKit',
+    '-framework', 'CoreMedia',
+    '-framework', 'AudioToolbox',
+  )
+  return args
 }
 
 /** 声纹模型默认借 voice-split 那份；可用 SPEAKER_EMBED_MODEL 覆盖。 */
