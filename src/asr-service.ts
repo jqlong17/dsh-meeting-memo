@@ -452,7 +452,9 @@ export class AsrRuntime {
     }
     if (model.kind !== 'coreml-sensevoice' && !sherpaReady(this.home)) {
       this.phase = 'failed'
-      this.message = 'sherpa-onnx 官方运行时还没放进插件目录。'
+      this.message = model.kind === 'onnx-sensevoice' && (process.platform === 'win32' || process.platform === 'linux')
+        ? '当前平台暂不支持实时录音。请在「离线导入」手动输入本机文件路径，用 SenseVoice 转写。'
+        : 'sherpa-onnx 官方运行时还没放进插件目录。'
       return
     }
     if (this.child && this.runningModelId === model.id) return

@@ -7,6 +7,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 
+import { downloadedModelId } from './model-selection.ts'
 import { isDemoActive, setDemoActive } from './demo.ts'
 import type { AsrModelsPayload, AsrStatusDTO, MinutesRangeDTO, UpdateStatusDTO, SpeakerPayload, BackgroundCardDTO, BackgroundsPayload, DayPayload, JobDTO, MemorySampleDTO, MinuteSessionDTO, MinutesOverview, MinutesPayload, ModelOfferDTO, SkillsPayload } from '../types.ts'
 import type { RpcCall, RpcError } from './rpc.ts'
@@ -1408,21 +1409,8 @@ export function Panel(props: PanelProps) {
   // 下载完成后自动切到刚下好的那份：Mac 上新手点的就是 Core ML，下完不切过去
   // 会一直停在「就绪但没选中」，录音服务起不来。已经有一份能用的选择时不抢。
   useEffect(() => {
-    const jobs = models?.downloads ?? []
-    const done = jobs.filter((job) => job.status === 'done')
-    if (!done.length) return
-    const current = (models?.models ?? []).find((item) => item.id === models?.selectedId) ?? null
-    if (current?.usable) return
-    const lastSegment = (value: string): string => value.replace(/\/+$/, '').split('/').pop() ?? ''
-    for (const job of done) {
-      const offer = (models?.offers ?? []).find((item) => item.id === job.id)
-      if (!offer) continue
-      const target = (models?.models ?? []).find((item) => item.usable && lastSegment(item.path) === offer.folder)
-      if (target && target.id !== models?.selectedId) {
-        void selectModel(target.id)
-        return
-      }
-    }
+    const id = downloadedModelId(models)
+    if (id) void selectModel(id)
   }, [models, selectModel])
 
   const downloadModel = async (id: string) => {
@@ -2687,14 +2675,16 @@ function ImportTimeInput({ value, max, onCommit }: {
     const ready = Boolean(current?.usable)
     const offer = (models?.offers ?? []).find((item) => item.id === 'sensevoice-small') ?? null
     const download = (models?.downloads ?? []).find((item) => item.id === 'sensevoice-small') ?? null
-    const localSenseVoice = (models?.models ?? []).find((item) => item.kind === 'onnx-sensevoice') ?? null
+    const localSenseVoice = current?.usable && current.kind === 'onnx-sensevoice'
+      ? current
+      : models?.models.find((item) => item.usable && item.kind === 'onnx-sensevoice') ?? null
     const coreml = (models?.models ?? []).find((item) => item.kind === 'coreml-sensevoice') ?? null
     const coremlSuggestion = models?.suggestion?.kind === 'coreml-sensevoice' && models.suggestion.ok ? models.suggestion : null
     const coremlOffer = (models?.offers ?? []).find((item) => item.id === 'sensevoice-coreml-int8') ?? null
     const coremlDownload = (models?.downloads ?? []).find((item) => item.id === 'sensevoice-coreml-int8') ?? null
     const coremlReady = Boolean(coreml?.usable || coremlSuggestion || coremlOffer?.present)
     const coremlPending = Boolean(coremlDownload && coremlDownload.status === 'running' && !coreml)
-    const onnxReady = Boolean(localSenseVoice?.usable || offer?.present)
+    const onnxReady = Boolean(localSenseVoice)
     const onnxPending = Boolean(download && download.status === 'running' && !localSenseVoice)
     const isOnnxActive = Boolean(localSenseVoice?.id && models?.selectedId && localSenseVoice.id === models.selectedId)
     const isCoremlActive = Boolean(coreml?.id && models?.selectedId && coreml.id === models.selectedId)
@@ -3010,6 +3000,7 @@ function ImportTimeInput({ value, max, onCommit }: {
                 </button>
               </div>
             ) : modelChoices.map((choice) => {
+              if (choice.key === 'coreml-int8' && !coremlOffer && !coreml && !coremlSuggestion) return null
               const active = choice.id ? current?.id === choice.id : false
               const pending = Boolean(download && download.status === 'running' && !choice.id)
               return (

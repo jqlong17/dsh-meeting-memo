@@ -35,6 +35,7 @@ export interface ModelProbe {
 }
 
 const FILE = 'asr-models.json'
+const SHERPA_SENSEVOICE = /^sherpa-onnx-sense-voice-/i
 
 const KINDS: AsrModelKind[] = ['coreml-sensevoice', 'onnx-sensevoice', 'zipformer', 'moonshine', 'whisper', 'detect', 'tts', 'vad', 'unknown']
 
@@ -183,13 +184,15 @@ export function classifyModel(dir: string): Omit<AsrModel, 'id' | 'addedAt' | 's
     return { ...base, kind: 'moonshine', capabilities: ['asr'], usable: true, format: 'Moonshine' }
   }
   if (has('tokens.txt') && lower.some((file) => file.endsWith('.onnx'))) {
+    const senseVoice = name.includes('sensevoice') || SHERPA_SENSEVOICE.test(name)
+      || (has('model.onnx') && has('config.yaml'))
     const streaming = name.includes('streaming') || lower.some((file) => file.includes('joiner') || file.includes('encoder'))
     return {
       ...base,
-      kind: name.includes('sensevoice') || has('model.onnx') && has('config.yaml') ? 'onnx-sensevoice' : 'zipformer',
+      kind: senseVoice ? 'onnx-sensevoice' : 'zipformer',
       capabilities: ['asr'],
       usable: true,
-      format: name.includes('sensevoice') ? 'SenseVoice' : streaming ? 'Zipformer 流式' : 'Zipformer',
+      format: senseVoice ? 'SenseVoice' : streaming ? 'Zipformer 流式' : 'Zipformer',
     }
   }
   if (bytes > 0 && lower.some((file) => /\.(onnx|pt|ort|bin|gguf|mlmodelc)$/.test(file))) {
@@ -396,6 +399,10 @@ export class AsrModelRegistry {
     const classified = classifyModel(model.path)
     if (!classified || !classified.usable) {
       return { ...model, usable: false, note: '模型目录不完整，缺少权重或词表文件，重新下载一份' }
+    }
+    // 旧版曾把官方下载的 SenseVoice 登记为 Zipformer。保留用户的名称和选中项。
+    if (model.kind === 'zipformer' && classified.kind === 'onnx-sensevoice' && SHERPA_SENSEVOICE.test(classified.name)) {
+      return { ...model, kind: classified.kind, format: classified.format, summary: describe(classified) }
     }
     return model
   }
