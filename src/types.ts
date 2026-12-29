@@ -103,6 +103,7 @@ export interface AsrModelDTO {
 
 export interface ModelOfferDTO {
   id: string
+  folder: string
   name: string
   summary: string
   capabilities: string[]

@@ -6,6 +6,9 @@ import test from 'node:test'
 
 import { audioHealthOf, audioNeedsRestart } from '../src/audio-health.ts'
 import { AsrModelRegistry, probeModel, scanLibrary } from '../src/asr-models.ts'
+import { downloadedModelId } from '../src/client/model-selection.ts'
+import { MODEL_OFFERS } from '../src/model-catalog.ts'
+import { sherpaCommand, sherpaHome } from '../src/sherpa.ts'
 import { applyMeasured, parseFootprint, trimMemory } from '../src/memory-sample.ts'
 import { appendActivity, appendSnippet, asrLogRoot } from '../src/asr-log.ts'
 import { readDay } from '../src/lifelog.ts'
@@ -109,6 +112,80 @@ test('a model library is tagged by capability instead of treated as one ASR mode
     assert.match(detect?.summary ?? '', /文本框/)
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the catalog SenseVoice archive selects the SenseVoice CLI without config.yaml', () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'mm-onnx-'))
+  try {
+    const offer = MODEL_OFFERS.find((item) => item.id === 'sensevoice-small')!
+    const library = path.join(home, 'library')
+    for (const folder of [offer.folder, 'sensevoice-small', 'sherpa-onnx-zipformer-ctc']) {
+      const dir = path.join(library, folder)
+      mkdirSync(dir, { recursive: true })
+      for (const file of ['model.onnx', 'model.int8.onnx', 'tokens.txt']) writeFileSync(path.join(dir, file), 'x')
+    }
+    const bin = path.join(sherpaHome(home), 'bin')
+    mkdirSync(bin, { recursive: true })
+    writeFileSync(path.join(bin, 'sherpa-onnx-offline'), '')
+
+    const registry = new AsrModelRegistry(home)
+    registry.setLibrary(library)
+    const { models } = registry.list()
+    const model = models.find((item) => item.name === offer.folder)!
+    assert.equal(model.kind, 'onnx-sensevoice')
+    assert.equal(model.format, 'SenseVoice')
+    registry.select(model.id)
+    assert.equal(registry.selected()?.kind, 'onnx-sensevoice')
+    const command = sherpaCommand(home, model.path, model.kind, 'test.wav')
+    assert.ok(command?.args.includes('--sense-voice-model=' + path.join(model.path, 'model.onnx')))
+    assert.equal(models.find((item) => item.name === 'sensevoice-small')?.kind, 'onnx-sensevoice')
+    assert.equal(models.find((item) => item.name === 'sherpa-onnx-zipformer-ctc')?.kind, 'zipformer')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('previously registered SenseVoice archives keep the user selection and name', () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'mm-registered-'))
+  try {
+    const dir = path.join(home, MODEL_OFFERS.find((item) => item.id === 'sensevoice-small')!.folder)
+    mkdirSync(dir)
+    for (const file of ['model.onnx', 'tokens.txt']) writeFileSync(path.join(dir, file), 'x')
+    const registry = new AsrModelRegistry(home)
+    const model = registry.add(dir, 'Custom ASR')
+    writeFileSync(path.join(home, 'asr-models.json'), JSON.stringify({
+      version: 1, selectedId: model.id, models: [{ ...model, kind: 'zipformer', format: 'Zipformer' }],
+    }))
+    const selected = registry.selected()
+    assert.equal(selected?.id, model.id)
+    assert.equal(selected?.name, 'Custom ASR')
+    assert.equal(selected?.kind, 'onnx-sensevoice')
+    assert.equal(selected?.format, 'SenseVoice')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('completed downloads match a whole host folder without replacing a usable selection', () => {
+  const offer = MODEL_OFFERS.find((item) => item.id === 'sensevoice-small')!
+  const models = [
+    { id: 'old', name: 'old', path: offer.folder, kind: 'onnx-sensevoice', addedAt: '', usable: false },
+    { id: 'new', name: 'new', path: '', kind: 'onnx-sensevoice', addedAt: '', usable: true },
+  ]
+  const state = {
+    models, selectedId: 'old', bundledDir: '', suggestion: null,
+    offers: [{ ...offer, url: offer.url!, present: true }],
+    downloads: [{ id: offer.id, name: offer.name, status: 'done' as const, received: 1, total: 1, message: '' }],
+  }
+  for (const platform of [path.win32, path.posix]) {
+    const dir = platform.join('models', offer.folder)
+    models[1].path = dir + platform.sep
+    assert.equal(downloadedModelId(state), 'new')
+    assert.equal(downloadedModelId({ ...state, selectedId: 'new' }), null)
+    assert.equal(downloadedModelId({ ...state, downloads: [] }), null)
+    models[1].path = dir + '-backup'
+    assert.equal(downloadedModelId(state), null)
   }
 })
 
