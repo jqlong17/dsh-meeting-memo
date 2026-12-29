@@ -1,5 +1,5 @@
 /**
- * 离线导入：起一个 `asr-helper transcribe` 子进程转写文件，把结果按任务落盘。
+ * 离线导入：用独立进程转写本地文件，把结果按任务落盘。
  *
  * 与实时采集的区别：
  * - 时间基准是文件内秒数，不是墙上时钟；
@@ -10,7 +10,9 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
+import { classifyModel } from './asr-models.ts'
 import type { MeetingService } from './service.ts'
 import {
   appendSnippet,
@@ -45,6 +47,10 @@ export class ImportError extends Error {
 interface Running {
   child: ChildProcess
   buffer: string
+}
+
+export function useSenseVoiceImport(modelDir: string, platform: NodeJS.Platform = process.platform): boolean {
+  return (platform === 'win32' || platform === 'linux') && classifyModel(modelDir)?.kind === 'onnx-sensevoice'
 }
 
 export class ImportService {
@@ -160,7 +166,7 @@ export class ImportService {
         patchMeta(this.home, next.id, { status: 'failed', error: '还没有下载语音模型' })
       } else {
         patchMeta(this.home, next.id, { status: 'running', startedAt: new Date().toISOString() })
-        this.spawnTranscribe(next.id, next.file, meta, modelDir)
+        this.spawnTranscribe(next.id, next.file, modelDir)
         return
       }
     }
@@ -188,14 +194,22 @@ export class ImportService {
     patchMeta(this.home, id, patch)
   }
 
-  private spawnTranscribe(id: string, file: string, meta: ImportMeta, modelDir: string): void {
-    const child = spawn(this.helper, ['transcribe', '--file', file, '--model', modelDir, '--language', this.resolveLanguage()], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+  private spawnTranscribe(id: string, file: string, modelDir: string): void {
+    const portable = useSenseVoiceImport(modelDir)
+    const language = this.resolveLanguage()
+    const child = portable
+      ? spawn(process.execPath, [
+        fileURLToPath(new URL('../scripts/import-sensevoice.mjs', import.meta.url)),
+        path.resolve(file), modelDir, language,
+      ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } })
+      : spawn(this.helper, ['transcribe', '--file', file, '--model', modelDir, '--language', language], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
     const state: Running = { child, buffer: '' }
     this.running.set(id, state)
     child.stdout?.setEncoding('utf8')
     child.stdout?.on('data', (chunk: string) => {
+      if (!this.running.has(id)) return
       state.buffer += chunk
       const lines = state.buffer.split('\n')
       state.buffer = lines.pop() ?? ''
@@ -216,7 +230,10 @@ export class ImportService {
     child.stderr?.on('data', (chunk: string) => {
       stderr = `${stderr}${chunk}`.slice(-2000)
     })
-    child.on('exit', (code) => {
+    child.on('error', (error) => { stderr = error.message })
+    // close 等待最后一批片段写入，启动失败时也会触发，避免卡住下一个任务。
+    child.on('close', (code) => {
+      this.flushMeta(id)
       this.running.delete(id)
       this.busy = false
       void this.pump()
@@ -226,16 +243,17 @@ export class ImportService {
       if (current.status !== 'running') return
       const finishedAt = new Date().toISOString()
       if (code === 0) {
-        this.queueMeta(id, { status: 'done', processedSec: current.durationSec || current.processedSec, finishedAt })
+        const durationSec = portable ? current.processedSec : current.durationSec
+        this.queueMeta(id, { status: 'done', durationSec, processedSec: durationSec || current.processedSec, finishedAt })
         return
       }
+      const partial = !portable && current.processedSec > 0
       this.queueMeta(id, {
-        status: current.processedSec > 0 ? 'done' : 'failed',
+        status: partial ? 'done' : 'failed',
         finishedAt,
-        error: current.processedSec > 0 ? undefined : (stderr.trim() || `转写进程退出（${code}）`),
+        error: partial ? undefined : (stderr.trim() || `转写进程退出（${code}）`),
       })
     })
-    void meta
   }
 
   private onEvent(id: string, event: Record<string, unknown>): void {
@@ -268,6 +286,9 @@ export class ImportService {
 
   /** 弹系统文件选择框，返回选中的绝对路径（可能是多个）。 */
   async pick(): Promise<string[]> {
+    if (process.platform !== 'darwin' && !existsSync(this.helper)) {
+      throw new ImportError('NO_PICKER', '请展开「或者手动输入路径」，粘贴本机音视频文件的完整路径。')
+    }
     return new Promise((resolve) => {
       const child = spawn(this.helper, ['pick'], { stdio: ['ignore', 'pipe', 'inherit'] })
       let stdout = ''

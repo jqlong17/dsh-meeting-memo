@@ -16,12 +16,20 @@ dsh plugin --profile <你的 profile> add github:jqlong17/dsh-meeting-memo
 
 装完**重启 DSH**：插件只在启动时扫描一次。
 
-首次使用会申请麦克风权限（会弹系统框）。**屏幕录制 macOS 不会主动弹框**，要在「系统设置 → 隐私与安全性 → 屏幕录制」里手动加上 **DeepSeek Harness** —— 采集进程以 DSH 的身份运行，加插件本身或采集助手都没用。加完重启 DSH。
+macOS 首次使用会申请麦克风权限（会弹系统框）。**屏幕录制 macOS 不会主动弹框**，要在「系统设置 → 隐私与安全性 → 屏幕录制」里手动加上 **DeepSeek Harness** —— 采集进程以 DSH 的身份运行，加插件本身或采集助手都没用。加完重启 DSH。
 
 语音模型在「转写服务」里下载，插件会按系统给出对应选项：
 
 - **macOS**：SenseVoiceSmall_int8（苹果 Core ML，约 227 MB），走神经引擎，内存占用明显更小。
-- **其它系统**：sensevoice-small ONNX fp32（约 1 GB）。
+- **Windows / Linux**：通用版 SenseVoice ONNX（约 1 GB）用于离线导入，暂不支持实时录音。
+
+### Windows / Linux 本地转写
+
+1. 安装 FFmpeg，在终端运行 `ffmpeg -version` 确认可用，然后重启 DSH。安装插件时请保留可选依赖 `sherpa-onnx-node` 和对应系统的运行库。
+2. 在「转写服务」里选中通用版。如果已经下载过，直接选中即可。
+3. 打开「离线导入」→「或者手动输入路径」，粘贴完整路径，例如 `C:\Meetings\周会.m4a`（不用加引号），再点「开始转写」。文件选择框仍需 macOS。
+
+插件在本机读取第一条音轨，按 20 秒分段，末段按实际长度保留。时间为片段范围，连续讲话可能在边界处断开。如需重试，请先删除失败的导入任务，原文件会保留。
 
 ## 面板里有什么
 

@@ -80,6 +80,9 @@
     "@deepseek-ai/cordis": ">=4.0.0",
     "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1"
   },
+  "optionalDependencies": {
+    "sherpa-onnx-node": "^2.0.4"
+  },
   "devDependencies": {
     "esbuild": "^0.28.2"
   },
